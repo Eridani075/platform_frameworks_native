@@ -71,6 +71,20 @@ bool is_multiuser_uid_isolated(uid_t uid) {
     return appid >= AID_ISOLATED_START && appid <= AID_ISOLATED_END;
 }
 
+static bool containsLineage(const std::string& name) {
+    return name.find("lineage") != std::string::npos;
+}
+
+static bool isTrustedAppDomain(const std::string& sid) {
+    return base::StartsWith(sid, "u:r:platform_app:") ||
+           base::StartsWith(sid, "u:r:platform_app_") ||
+           base::StartsWith(sid, "u:r:system_app:");
+}
+
+static bool shouldFilterCustomRomServices(const Access::CallingContext& ctx) {
+    return multiuser_get_app_id(ctx.uid) >= AID_APP && !isTrustedAppDomain(ctx.sid);
+}
+
 #ifndef VENDORSERVICEMANAGER
 
 struct ManifestWithDescription {
@@ -435,6 +449,9 @@ os::Service ServiceManager::tryGetService(const std::string& name, bool startIfN
 #endif
     if (accessorName.has_value()) {
         auto ctx = mAccess->getCallingContext();
+        if (containsLineage(name) && shouldFilterCustomRomServices(ctx)) {
+            return os::Service::make<os::Service::Tag::accessor>(nullptr);
+        }
         if (!mAccess->canFind(ctx, name)) {
             return os::Service::make<os::Service::Tag::accessor>(nullptr);
         }
@@ -452,6 +469,10 @@ os::ServiceWithMetadata ServiceManager::tryGetBinder(const std::string& name,
             PERFETTO_TE_PROTO_FIELD_CSTR(kProtoServiceName, name.c_str())));
 
     auto ctx = mAccess->getCallingContext();
+
+    if (containsLineage(name) && shouldFilterCustomRomServices(ctx)) {
+        return os::ServiceWithMetadata();
+    }
 
     sp<IBinder> out;
     Service* service = nullptr;
@@ -605,24 +626,24 @@ Status ServiceManager::addService(const std::string& name, const sp<IBinder>& bi
 Status ServiceManager::listServices(int32_t dumpPriority, std::vector<std::string>* outList) {
     SM_PERFETTO_TRACE_FUNC();
 
-    if (!mAccess->canList(mAccess->getCallingContext())) {
+    auto ctx = mAccess->getCallingContext();
+    if (!mAccess->canList(ctx)) {
         return Status::fromExceptionCode(Status::EX_SECURITY, "SELinux denied.");
     }
 
+    const bool filterLineageServices = shouldFilterCustomRomServices(ctx);
     size_t toReserve = 0;
     for (auto const& [name, service] : mNameToService) {
-        (void) name;
-
-        if (service.dumpPriority & dumpPriority) ++toReserve;
+        if ((service.dumpPriority & dumpPriority) &&
+            !(filterLineageServices && containsLineage(name))) ++toReserve;
     }
 
     CHECK(outList->empty());
 
     outList->reserve(toReserve);
     for (auto const& [name, service] : mNameToService) {
-        (void) service;
-
-        if (service.dumpPriority & dumpPriority) {
+        if ((service.dumpPriority & dumpPriority) &&
+            !(filterLineageServices && containsLineage(name))) {
             outList->push_back(name);
         }
     }

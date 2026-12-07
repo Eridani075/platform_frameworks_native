@@ -305,6 +305,77 @@ TEST(GetService, NotAllowedFromIsolated) {
     EXPECT_EQ(nullptr, outBinder);
 }
 
+TEST(GetService, RomServicesHiddenFromApps) {
+    std::unique_ptr<MockAccess> access = std::make_unique<NiceMock<MockAccess>>();
+    MockAccess* accessPtr = access.get();
+    ON_CALL(*access, getCallingContext()).WillByDefault(Return(Access::CallingContext{
+            .uid = AID_SYSTEM,
+    }));
+    ON_CALL(*access, canAdd(_, _)).WillByDefault(Return(true));
+    ON_CALL(*access, canFind(_, _)).WillByDefault(Return(true));
+    sp<NiceMock<MockServiceManager>> sm = sp<NiceMock<MockServiceManager>>::make(std::move(access));
+
+    sp<IBinder> activityBinder = getBinder();
+    sp<IBinder> lineageBinder = getBinder();
+    sp<IBinder> lineageHalBinder = getBinder();
+    ASSERT_TRUE(sm->addService("activity", activityBinder, false,
+                               IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT).isOk());
+    ASSERT_TRUE(sm->addService("lineagehardware", lineageBinder, false,
+                               IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT).isOk());
+    ASSERT_TRUE(sm->addService("vendor.lineage.health.IChargingControl/default", lineageHalBinder,
+                               false, IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT).isOk());
+
+    auto expectVisible = [&](const Access::CallingContext& ctx) {
+        ON_CALL(*accessPtr, getCallingContext()).WillByDefault(Return(ctx));
+        Service out;
+        sp<IBinder> outBinder;
+
+        EXPECT_TRUE(sm->getService("lineagehardware", &outBinder).isOk());
+        EXPECT_EQ(lineageBinder, outBinder);
+        EXPECT_TRUE(sm->getService2("lineagehardware", &out).isOk());
+        EXPECT_EQ(lineageBinder, out.get<Service::Tag::serviceWithMetadata>().service);
+        EXPECT_TRUE(sm->checkService("vendor.lineage.health.IChargingControl/default", &outBinder).isOk());
+        EXPECT_EQ(lineageHalBinder, outBinder);
+        EXPECT_TRUE(sm->checkService2("vendor.lineage.health.IChargingControl/default", &out).isOk());
+        EXPECT_EQ(lineageHalBinder, out.get<Service::Tag::serviceWithMetadata>().service);
+    };
+
+    expectVisible(Access::CallingContext{.uid = AID_SYSTEM});
+    expectVisible(Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:platform_app:s0:c512,c768"});
+    expectVisible(Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:platform_app_36:s0:c512,c768"});
+    expectVisible(Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:system_app:s0"});
+
+    EXPECT_CALL(*sm, tryStartService(_, _)).Times(0);
+
+    for (const Access::CallingContext& ctx : {
+                 Access::CallingContext{.uid = AID_APP_START},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:untrusted_app:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:gmscore_app:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START + 100000,
+                                        .sid = "u:r:untrusted_app:s0:c512,c768"},
+         }) {
+        ON_CALL(*accessPtr, getCallingContext()).WillByDefault(Return(ctx));
+        Service out;
+        sp<IBinder> outBinder;
+
+        EXPECT_TRUE(sm->getService("activity", &outBinder).isOk());
+        EXPECT_EQ(activityBinder, outBinder);
+
+        for (const char* name : {"lineagehardware",
+                                 "vendor.lineage.health.IChargingControl/default",
+                                 "lineageunregistered"}) {
+            EXPECT_TRUE(sm->getService(name, &outBinder).isOk());
+            EXPECT_EQ(nullptr, outBinder);
+            EXPECT_TRUE(sm->getService2(name, &out).isOk());
+            EXPECT_EQ(nullptr, out.get<Service::Tag::serviceWithMetadata>().service);
+            EXPECT_TRUE(sm->checkService(name, &outBinder).isOk());
+            EXPECT_EQ(nullptr, outBinder);
+            EXPECT_TRUE(sm->checkService2(name, &out).isOk());
+            EXPECT_EQ(nullptr, out.get<Service::Tag::serviceWithMetadata>().service);
+        }
+    }
+}
+
 TEST(ListServices, NoPermissions) {
     std::unique_ptr<MockAccess> access = std::make_unique<NiceMock<MockAccess>>();
 
@@ -335,6 +406,53 @@ TEST(ListServices, AllServices) {
 
     // all there and in the right order
     EXPECT_THAT(out, ElementsAre("sa", "sb", "sc", "sd"));
+}
+
+TEST(ListServices, RomServicesHiddenFromApps) {
+    std::unique_ptr<MockAccess> access = std::make_unique<NiceMock<MockAccess>>();
+    MockAccess* accessPtr = access.get();
+    ON_CALL(*access, getCallingContext()).WillByDefault(Return(Access::CallingContext{
+            .uid = AID_SYSTEM,
+    }));
+    ON_CALL(*access, canAdd(_, _)).WillByDefault(Return(true));
+    ON_CALL(*access, canList(_)).WillByDefault(Return(true));
+    sp<ServiceManager> sm = sp<NiceMock<MockServiceManager>>::make(std::move(access));
+
+    for (const char* name : {"activity", "lineagehardware", "lineagelivedisplay",
+                             "org.lineageos.hardware.IHardware/default", "vendor.lineagehardware"}) {
+        ASSERT_TRUE(sm->addService(name, getBinder(), false,
+                                   IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT).isOk());
+    }
+
+    std::vector<std::string> out;
+    ASSERT_TRUE(sm->listServices(IServiceManager::DUMP_FLAG_PRIORITY_ALL, &out).isOk());
+    EXPECT_THAT(out, ElementsAre("activity", "lineagehardware", "lineagelivedisplay",
+                                 "org.lineageos.hardware.IHardware/default", "vendor.lineagehardware"));
+
+    for (const Access::CallingContext& ctx : {
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:platform_app:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:platform_app_36:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:system_app:s0"},
+         }) {
+        ON_CALL(*accessPtr, getCallingContext()).WillByDefault(Return(ctx));
+        out.clear();
+        ASSERT_TRUE(sm->listServices(IServiceManager::DUMP_FLAG_PRIORITY_ALL, &out).isOk());
+        EXPECT_THAT(out, ElementsAre("activity", "lineagehardware", "lineagelivedisplay",
+                                     "org.lineageos.hardware.IHardware/default",
+                                     "vendor.lineagehardware"));
+    }
+
+    for (const Access::CallingContext& ctx : {
+                 Access::CallingContext{.uid = AID_APP_START},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:untrusted_app:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START, .sid = "u:r:gmscore_app:s0:c512,c768"},
+                 Access::CallingContext{.uid = AID_APP_START + 100000},
+         }) {
+        ON_CALL(*accessPtr, getCallingContext()).WillByDefault(Return(ctx));
+        out.clear();
+        ASSERT_TRUE(sm->listServices(IServiceManager::DUMP_FLAG_PRIORITY_ALL, &out).isOk());
+        EXPECT_THAT(out, ElementsAre("activity"));
+    }
 }
 
 TEST(ListServices, CriticalServices) {
